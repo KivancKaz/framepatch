@@ -12,11 +12,19 @@ Find gaps in a numbered image sequence before encoding your video. FramePatch ch
 python demo.py
 ~~~
 
-The demo creates 96 expected positions in a temporary image sequence. Seven frames are absent and two files are empty. The resulting plan selects just nine frames.
+The demo creates 96 expected positions in a temporary image sequence. Seven frames are absent and two files are empty. The demo protects frame 48 and budgets three repairs. Fixing 41, 42 and 67 would restore a 57-frame window from 15 through 71. Six candidates remain outside the plan.
 
 ~~~text
--f 12..14,41..42,67,72..73,96
+-f 41..42,67
 ~~~
+
+## Rescue a shot on a frame budget
+
+    python framepatch.py renders "shot_####.png" 1 240 --budget 5 --anchor 120 --html window.html
+
+FramePatch uses a sliding window to find the longest run of sampled frames that could pass after at most five repairs. An optional anchor keeps your key moment inside that run. Ties prefer fewer repairs, then the earlier start. A budget of zero finds the longest existing run. Paths requiring inspection always break a run. With --missing-only, small files break it too.
+
+JSON keeps all scan findings and restricts retry and batches to the chosen window. A null rescue.bounds means no window qualified. Exit codes still describe the audit. With --step above 1, unsampled frames have unknown status. The budget counts frames, not seconds. Always check the repaired sequence before encoding.
 
 ## Check a real sequence
 
@@ -39,10 +47,24 @@ Wait for active writes to finish before scanning. A passing file can still conta
 Review the list and confirm your scene, camera and output settings first. For the demo range, the equivalent Blender command would be:
 
 ~~~sh
-blender -b scene.blend -o "//retries/shot_####" -F PNG -f 12..14,41..42,67,72..73,96
+blender -b scene.blend -o "//retries/shot_####" -F PNG -f 41..42,67
 ~~~
 
 Use a fresh output directory. Check the new frames before combining them with the original sequence. Very fragmented plans may need to be split across multiple commands.
+
+## 0.2.0 · Compare scans and split retries
+
+From the project folder, save an audit before a retry. Exit 1 means the audit found frames to review. Run the next command after the render has changed.
+
+    python framepatch.py renders "shot_####.exr" 1 240 --json > before.json
+    python framepatch.py renders "shot_####.exr" 1 240 --baseline before.json --missing-only --batch-size 12 --max-chars 80 --html after.html
+
+- Use a fresh JSON filename. Shell redirection overwrites existing files.
+- A baseline must cover the same pattern, bounds, step and minimum size. Folder paths are omitted for privacy, so choose the same shot yourself.
+- The comparison lists recovered frames, newly flagged frames (regressed) and changes between flagged states. Unresolved counts frames flagged in both scans. With --fail-on-regression only newly flagged frames cause exit 1. A zero code in this mode can still include older problems.
+- Use --step 4 on both scans to inspect 1, 5, 9 and so on. Unchecked frames never enter the plan. Omitted step in a legacy baseline means 1.
+- --missing-only keeps small files in the audit but removes them from retries. Links and directories always require review.
+- --batch-size limits the frame count. --max-chars limits the ASCII argument after -f, excluding the rest of the command. The default when batching is 2048 characters. JSON retains the full retry intervals and adds batches with count and argument. Run each argument separately if needed. No commands run automatically.
 
 ## Integrate with a queue
 

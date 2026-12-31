@@ -18,7 +18,7 @@ def ranges(numbers):
     return out
 
 
-def audit(folder, pattern, start, end, min_bytes=1):
+def audit(folder, pattern, start, end, min_bytes=1, step=1):
     """Match one exact filename template, such as shot_####.png."""
     folder = Path(folder)
     if not folder.is_dir():
@@ -28,10 +28,12 @@ def audit(folder, pattern, start, end, min_bytes=1):
         raise ValueError("Use one block of 1–12 # characters in a filename")
     if not 0 <= start <= end <= 1048574 or end - start >= 100000 or min_bytes < 1:
         raise ValueError("Check frame bounds (0–1048574, up to 100000 frames) and minimum size")
+    if type(step) is not int or not 1 <= step <= 100000:
+        raise ValueError("Step must be 1–100000")
     prefix, marks, suffix = parts.groups()
     flags = {"missing": [], "small": [], "inspect": []}
     retry = []
-    for index in range(start, end + 1):
+    for index in range(start, end + 1, step):
         path = folder / f"{prefix}{index:0{len(marks)}d}{suffix}"
         try:
             if path.is_symlink():
@@ -51,9 +53,9 @@ def audit(folder, pattern, start, end, min_bytes=1):
         flags[state].append(index)
         if state != "inspect":
             retry.append(index)
-    total = end - start + 1
+    total = (end - start) // step + 1
     return dict(pattern=pattern, start=start, end=end, min_bytes=min_bytes,
-                total=total, passed=total - sum(map(len, flags.values())),
+                step=step, total=total, passed=total - sum(map(len, flags.values())),
                 **flags, retry=ranges(retry))
 
 
@@ -63,6 +65,108 @@ def span(a, b):
 
 def plan(result):
     return ",".join(span(a, b) for a, b in result["retry"])
+
+
+def batches(result, limit, max_chars=2048, missing_only=False):
+    """Bound each -f argument by both frame count and ASCII length."""
+    if type(limit) is not int or not 1 <= limit <= 100000:
+        raise ValueError("Batch size must be 1–100000")
+    if type(max_chars) is not int or not 7 <= max_chars <= 8192:
+        raise ValueError("Argument length must be 7–8192")
+    ids = result["missing"] if missing_only else sorted(result["missing"] + result["small"])
+    if "rescue" in result:
+        ids = [i for a, b in result["rescue"]["retry"] for i in range(a, b + 1)]
+    jobs, runs = [], []
+    count = length = 0
+    for frame in ids:
+        join = bool(runs and runs[-1][1] + 1 == frame)
+        if join:
+            start, end = runs[-1]
+            extra = len(span(start, frame)) - len(span(start, end))
+        else:
+            extra = len(str(frame)) + bool(runs)
+        if count == limit or length + extra > max_chars:
+            jobs.append(dict(count=count, argument=plan({"retry": runs})))
+            runs, count, length = [], 0, 0
+            join, extra = False, len(str(frame))
+        if join:
+            runs[-1][1] = frame
+        else:
+            runs.append([frame, frame])
+        count += 1
+        length += extra
+    if count:
+        jobs.append(dict(count=count, argument=plan({"retry": runs})))
+    return jobs
+
+
+def compare(current, previous):
+    """Compare a compatible earlier audit without trusting saved counts."""
+    if not isinstance(previous, dict):
+        raise ValueError("Expected an audit JSON object")
+    for key in ("pattern", "start", "end", "min_bytes"):
+        if type(previous.get(key)) is not type(current[key]) or previous[key] != current[key]:
+            raise ValueError(f"Baseline mismatch: {key}")
+
+    if type(previous.get("step", 1)) is not int or previous.get("step", 1) != current.get("step", 1):
+        raise ValueError("Baseline mismatch: step")
+
+    def states(data):
+        out = {}
+        for key in ("missing", "small", "inspect"):
+            if not isinstance(data.get(key), list):
+                raise ValueError(f"Expected list: {key}")
+            for i in data[key]:
+                if type(i) is not int or not current["start"] <= i <= current["end"] or i in out:
+                    raise ValueError("Invalid or overlapping frame IDs")
+                if (i - current["start"]) % current.get("step", 1):
+                    raise ValueError("Baseline frame falls outside the sample grid")
+                out[i] = key
+        return out
+
+    old, new = states(previous), states(current)
+    return dict(recovered=ranges(sorted(old.keys() - new.keys())),
+                regressed=ranges(sorted(new.keys() - old.keys())),
+                changed=ranges(sorted(i for i in old.keys() & new.keys() if old[i] != new[i])),
+                unresolved=len(old.keys() & new.keys()))
+
+
+def rescue(result, budget, missing_only=False, anchor=None):
+    """Maximize consecutive checked samples, then minimize repairs and start."""
+    if type(budget) is not int or not 0 <= budget <= 100000:
+        raise ValueError("Budget must be 0–100000 frames")
+    start, end, step = result["start"], result["end"], result.get("step", 1)
+    if anchor is not None and (type(anchor) is not int or not start <= anchor <= end
+                               or (anchor - start) % step):
+        raise ValueError("Anchor must be a checked frame")
+    blocked = set(result["inspect"])
+    candidates = set(result["missing"])
+    (blocked if missing_only else candidates).update(result["small"])
+    left, cost = start, 0
+    best = (0, 0, 0)
+    bounds = None
+    for right in range(start, end + 1, step):
+        if right in blocked:
+            left, cost = right + step, 0
+            continue
+        cost += right in candidates
+        while cost > budget:
+            cost -= left in candidates
+            left += step
+        if left > right or (anchor is not None and not left <= anchor <= right):
+            continue
+        score = ((right - left) // step + 1, -cost, -left)
+        if score > best:
+            best, bounds = score, [left, right]
+    selected = [] if not bounds else sorted(i for i in candidates if bounds[0] <= i <= bounds[1])
+    return dict(budget=budget, anchor=anchor, bounds=bounds, samples=best[0],
+                repairs=len(selected), deferred=len(candidates)-len(selected),
+                retry=ranges(selected))
+
+
+def set_rescue(result, budget, missing_only=False, anchor=None):
+    result["rescue"] = rescue(result, budget, missing_only, anchor)
+    result["retry"] = result["rescue"]["retry"]
 
 
 def report(result):
@@ -77,18 +181,39 @@ def report(result):
     for k in ("missing", "small", "inspect"):
         ids = ", ".join(span(a, b) for a, b in ranges(r[k]))
         rows.append(f'<p class="{k}">{labels[k]}</p><code>{ids or "None"}</code>')
+    step = r.get("step", 1)
     width = (r["total"] + 119) // 120
     bins = ["passed"] * ((r["total"] + width - 1) // width)
     for k in ("small", "missing", "inspect"):
         for i in r[k]:
-            bins[(i - r["start"]) // width] = k
+            bins[(i - r["start"]) // step // width] = k
     bars = ""
     for j, k in enumerate(bins):
-        lo = r["start"] + j * width
-        hi = min(r["end"], lo + width - 1)
+        lo = r["start"] + j * width * step
+        hi = min(r["start"] + (r["total"] - 1) * step, lo + (width - 1) * step)
         bars += f'<i class="{k}" title="{lo}–{hi} · {labels[k]}"></i>'
     safe = html.escape(r["pattern"])
     retry = plan(r) or "No automatic retry candidates"
+    details = ""
+    if "rescue" in r:
+        w = r["rescue"]
+        label = span(*w["bounds"]) if w["bounds"] else "No eligible window"
+        details += f"""<article style="border-left:4px solid #69e2b7">
+<h2>Rescue window · {label}</h2>
+<meter style="width:100%" value="{w['samples']}" max="{r['total']}"></meter>
+<p>{w['samples']} consecutive samples at step {step} after successful repairs</p>
+<p>{w['repairs']} of {w['budget']} repairs used · {w['deferred']} deferred</p></article>"""
+    if "batches" in r:
+        details += "<article><h2>Retry batches</h2>" + "".join(
+            f'<p>{job["count"]} frames</p><code>-f {job["argument"]}</code>'
+            for job in r["batches"]) + "</article>"
+        retry = "Use the bounded arguments below" if r["batches"] else "No retry candidates"
+    if "comparison" in r:
+        details += "<article><h2>Since the previous audit</h2>"
+        for key, value in r["comparison"].items():
+            text = str(value) if isinstance(value, int) else ", ".join(span(*pair) for pair in value)
+            details += f"<p>{key.title()}</p><code>{html.escape(text or 'None')}</code>"
+        details += "</article>"
     return f"""<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>FramePatch · {safe}</title>
@@ -106,11 +231,11 @@ small,footer{{color:#b3c1cf}}code,h1{{overflow-wrap:anywhere}}code{{line-height:
 h2{{font-size:17px;margin-top:0}}p{{margin-bottom:3px;font-size:14px}}
 @media(max-width:550px){{section{{grid-template-columns:1fr 1fr}}aside{{gap:1px}}}}
 </style><header><b>▥</b> FramePatch</header><h1>{safe}</h1>
-<small>Frames {r["start"]}–{r["end"]} · {r["total"]:,} expected · Minimum {r["min_bytes"]:,} bytes</small>
+<small>Frames {r["start"]}–{r["end"]} · {r["total"]:,} expected · Step {step} · Minimum {r["min_bytes"]:,} bytes</small>
 <section>{cards}</section><aside>{bars}</aside>
 <small>Each bar covers up to {width} frame(s). Review takes priority over missing and small frames.</small>
 <article><h2>Blender retry range</h2><code>{retry}</code>
-{''.join(rows)}</article><footer>File presence and size only. Review flagged paths manually.
+{''.join(rows)}</article>{details}<footer>File presence and size only. Review flagged paths manually.
 No frames were changed or rendered.</footer></html>"""
 
 
@@ -120,18 +245,41 @@ def main(argv=None):
     parser.add_argument("pattern", help="e.g. shot_####.png")
     parser.add_argument("start", type=int)
     parser.add_argument("end", type=int)
+    parser.add_argument("--step", type=int, default=1, help="Check every Nth frame from start")
     parser.add_argument("--min-bytes", type=int, default=1)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--html", type=Path, help="Create a new HTML report")
+    parser.add_argument("--batch-size", type=int, help="Maximum frames per Blender argument")
+    parser.add_argument("--max-chars", type=int, help="Bound each argument (7–8192, default 2048)")
+    parser.add_argument("--missing-only", action="store_true", help="Exclude small files from retries")
+    parser.add_argument("--baseline", type=Path, help="Compare a previous JSON audit")
+    parser.add_argument("--fail-on-regression", action="store_true", help="Fail only for newly flagged frames")
+    parser.add_argument("--budget", type=int, help="Plan the longest run within N frame repairs")
+    parser.add_argument("--anchor", type=int, help="Require this sampled frame in the selected run")
     args = parser.parse_args(argv)
+    if args.anchor is not None and args.budget is None:
+        parser.error("--anchor requires --budget")
+    if args.fail_on_regression and not args.baseline:
+        parser.error("--fail-on-regression requires --baseline")
     try:
-        r = audit(args.folder, args.pattern, args.start, args.end, args.min_bytes)
+        r = audit(args.folder, args.pattern, args.start, args.end, args.min_bytes, args.step)
+        if args.baseline:
+            previous = json.loads(args.baseline.read_text(encoding="utf-8-sig"))
+            r["comparison"] = compare(r, previous)
+        if args.missing_only:
+            r["retry"] = ranges(r["missing"])
+        if args.budget is not None:
+            set_rescue(r, args.budget, args.missing_only, args.anchor)
+        if args.batch_size is not None or args.max_chars is not None or args.budget is not None:
+            r["batches"] = batches(r, args.batch_size if args.batch_size is not None else 100000,
+                                   args.max_chars if args.max_chars is not None else 2048,
+                                   args.missing_only)
         if args.html:
             if args.html.suffix.lower() != ".html":
                 raise ValueError("Report must end in .html")
             with args.html.open("x", encoding="utf-8") as out:
                 out.write(report(r))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         parser.error(str(exc))
     if args.json:
         print(json.dumps(r))
@@ -139,8 +287,19 @@ def main(argv=None):
         print(f'{r["passed"]}/{r["total"]} passed')
         for key in ("missing", "small", "inspect"):
             print(key, len(r[key]))
-        if r["retry"]:
+        if "rescue" in r:
+            w = r["rescue"]
+            print("Rescue:", w["bounds"], "samples:", w["samples"],
+                  "repairs:", w["repairs"], "deferred:", w["deferred"])
+        if "comparison" in r:
+            print("Changes:", json.dumps(r["comparison"]))
+        if "batches" in r:
+            for job in r["batches"]:
+                print("Blender frame argument:", "-f", job["argument"])
+        elif r["retry"]:
             print("Blender frame argument:", "-f", plan(r))
+    if args.fail_on_regression:
+        return int(bool(r["comparison"]["regressed"]))
     return int(r["passed"] != r["total"])
 
 
