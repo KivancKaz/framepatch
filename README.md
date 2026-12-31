@@ -18,6 +18,12 @@ The demo creates 96 expected positions in a temporary image sequence. Seven fram
 -f 41..42,67
 ~~~
 
+## 0.4.0 · Find the cheapest preview
+
+    python framepatch.py renders "shot_####.png" 1 240 --window 48 --anchor 120 --json
+
+Choose --window for an exact sample count or --budget for a maximum repair count. For a two-second, 24 fps preview at step 1, the example selects the 48-frame window containing frame 120 that needs the fewest repairs. Ties go to the earlier window. A null rescue.bounds means every eligible window crosses a blocked frame. The scan status still describes the complete sequence.
+
 ## Rescue a shot on a frame budget
 
     python framepatch.py renders "shot_####.png" 1 240 --budget 5 --anchor 120 --html window.html

@@ -164,6 +164,38 @@ def rescue(result, budget, missing_only=False, anchor=None):
                 retry=ranges(selected))
 
 
+def minimum_repairs(result, length, missing_only=False, anchor=None):
+    """Find the cheapest exact-length window using a rolling repair count."""
+    if type(length) is not int or not 1 <= length <= result["total"]:
+        raise ValueError("Window must be between 1 and the number of sampled frames")
+    start, end, step = result["start"], result["end"], result.get("step", 1)
+    if anchor is not None and (type(anchor) is not int or not start <= anchor <= end
+                                or (anchor - start) % step):
+        raise ValueError("Anchor must be a checked frame")
+    blocked, repair = set(result["inspect"]), set(result["missing"])
+    (blocked if missing_only else repair).update(result["small"])
+    cost = obstacles = 0
+    best = None
+    for right in range(start, end + 1, step):
+        left = right - (length - 1) * step
+        cost += right in repair
+        obstacles += right in blocked
+        if left < start:
+            continue
+        if left > start:
+            cost -= (left - step) in repair
+            obstacles -= (left - step) in blocked
+        if obstacles or (anchor is not None and not left <= anchor <= right):
+            continue
+        if best is None or cost < best[0]:
+            best = cost, left, right
+    bounds = list(best[1:]) if best else None
+    ids = sorted(i for i in repair if best and best[1] <= i <= best[2])
+    return dict(budget=best[0] if best else None, anchor=anchor, bounds=bounds,
+                requested=length, samples=length if best else 0, repairs=len(ids),
+                deferred=len(repair)-len(ids), retry=ranges(ids))
+
+
 def set_rescue(result, budget, missing_only=False, anchor=None):
     result["rescue"] = rescue(result, budget, missing_only, anchor)
     result["retry"] = result["rescue"]["retry"]
@@ -198,11 +230,14 @@ def report(result):
     if "rescue" in r:
         w = r["rescue"]
         label = span(*w["bounds"]) if w["bounds"] else "No eligible window"
+        caption = ("No qualifying run" if not w["bounds"] else
+                   f'{w["repairs"]} repairs needed' if "requested" in w else
+                   f'{w["repairs"]} of {w["budget"]} repairs used')
         details += f"""<article style="border-left:4px solid #69e2b7">
 <h2>Rescue window · {label}</h2>
 <meter style="width:100%" value="{w['samples']}" max="{r['total']}"></meter>
 <p>{w['samples']} consecutive samples at step {step} after successful repairs</p>
-<p>{w['repairs']} of {w['budget']} repairs used · {w['deferred']} deferred</p></article>"""
+<p>{caption} · {w['deferred']} deferred</p></article>"""
     if "batches" in r:
         details += "<article><h2>Retry batches</h2>" + "".join(
             f'<p>{job["count"]} frames</p><code>-f {job["argument"]}</code>'
@@ -254,11 +289,13 @@ def main(argv=None):
     parser.add_argument("--missing-only", action="store_true", help="Exclude small files from retries")
     parser.add_argument("--baseline", type=Path, help="Compare a previous JSON audit")
     parser.add_argument("--fail-on-regression", action="store_true", help="Fail only for newly flagged frames")
-    parser.add_argument("--budget", type=int, help="Plan the longest run within N frame repairs")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--window", type=int, help="Minimize repairs for exactly N consecutive samples")
+    mode.add_argument("--budget", type=int, help="Plan the longest run within N frame repairs")
     parser.add_argument("--anchor", type=int, help="Require this sampled frame in the selected run")
     args = parser.parse_args(argv)
-    if args.anchor is not None and args.budget is None:
-        parser.error("--anchor requires --budget")
+    if args.anchor is not None and args.budget is None and args.window is None:
+        parser.error("--anchor requires --budget or --window")
     if args.fail_on_regression and not args.baseline:
         parser.error("--fail-on-regression requires --baseline")
     try:
@@ -270,7 +307,10 @@ def main(argv=None):
             r["retry"] = ranges(r["missing"])
         if args.budget is not None:
             set_rescue(r, args.budget, args.missing_only, args.anchor)
-        if args.batch_size is not None or args.max_chars is not None or args.budget is not None:
+        if args.window is not None:
+            r["rescue"] = minimum_repairs(r, args.window, args.missing_only, args.anchor)
+            r["retry"] = r["rescue"]["retry"]
+        if args.batch_size is not None or args.max_chars is not None or "rescue" in r:
             r["batches"] = batches(r, args.batch_size if args.batch_size is not None else 100000,
                                    args.max_chars if args.max_chars is not None else 2048,
                                    args.missing_only)
