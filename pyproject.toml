@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "framepatch-local"
-version = "0.4.0"
+version = "0.5.0"
 description = "Find missing image sequence frames and plan targeted Blender retries"
 requires-python = ">=3.10"
 license = "MIT"

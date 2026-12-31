@@ -1,5 +1,7 @@
 # FramePatch
 
+**0.5.0** · For active render folders try `--settle 30`. Files modified within 30 seconds of scan start appear in recent and inspect. They cannot pass, enter retry batches or be used in a rescue window. The default is 0 (disabled). Baselines must use the same setting. Modification time is a hint, not a file lock. Scan again after writing stops.
+
 Find gaps in a numbered image sequence before encoding your video. FramePatch checks each expected filename and its size, then groups retry candidates into a Blender frame argument. It runs locally with Python 3.10+ and the standard library.
 
 ![Offline report with 87 passing frames, seven missing and two empty files](preview.jpg)

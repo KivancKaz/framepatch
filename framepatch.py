@@ -4,6 +4,8 @@ import argparse
 import html
 import json
 import re
+import stat
+import time
 from pathlib import Path
 
 
@@ -18,7 +20,7 @@ def ranges(numbers):
     return out
 
 
-def audit(folder, pattern, start, end, min_bytes=1, step=1):
+def audit(folder, pattern, start, end, min_bytes=1, step=1, *, settle=0):
     """Match one exact filename template, such as shot_####.png."""
     folder = Path(folder)
     if not folder.is_dir():
@@ -30,22 +32,26 @@ def audit(folder, pattern, start, end, min_bytes=1, step=1):
         raise ValueError("Check frame bounds (0–1048574, up to 100000 frames) and minimum size")
     if type(step) is not int or not 1 <= step <= 100000:
         raise ValueError("Step must be 1–100000")
+    if type(settle) is not int or not 0 <= settle <= 86400:
+        raise ValueError("Settle time must be 0–86400 seconds")
+    cutoff = time.time_ns() - settle * 1_000_000_000
+    recent = []
     prefix, marks, suffix = parts.groups()
     flags = {"missing": [], "small": [], "inspect": []}
     retry = []
     for index in range(start, end + 1, step):
         path = folder / f"{prefix}{index:0{len(marks)}d}{suffix}"
         try:
-            if path.is_symlink():
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
                 state = "inspect"
+            elif settle and info.st_mtime_ns > cutoff:
+                recent.append(index)
+                state = "inspect"
+            elif info.st_size < min_bytes:
+                state = "small"
             else:
-                size = path.stat().st_size
-                if not path.is_file():
-                    state = "inspect"
-                elif size < min_bytes:
-                    state = "small"
-                else:
-                    continue
+                continue
         except FileNotFoundError:
             state = "missing"
         except OSError:
@@ -55,7 +61,7 @@ def audit(folder, pattern, start, end, min_bytes=1, step=1):
             retry.append(index)
     total = (end - start) // step + 1
     return dict(pattern=pattern, start=start, end=end, min_bytes=min_bytes,
-                step=step, total=total, passed=total - sum(map(len, flags.values())),
+                settle=settle, recent=recent, step=step, total=total, passed=total - sum(map(len, flags.values())),
                 **flags, retry=ranges(retry))
 
 
@@ -110,6 +116,9 @@ def compare(current, previous):
 
     if type(previous.get("step", 1)) is not int or previous.get("step", 1) != current.get("step", 1):
         raise ValueError("Baseline mismatch: step")
+
+    if type(previous.get("settle", 0)) is not int or previous.get("settle", 0) != current.get("settle", 0):
+        raise ValueError("Baseline mismatch: settle")
 
     def states(data):
         out = {}
@@ -227,6 +236,11 @@ def report(result):
     safe = html.escape(r["pattern"])
     retry = plan(r) or "No automatic retry candidates"
     details = ""
+    if r.get("settle"):
+        details += (f'<article><h2>Recent writes · {r["settle"]} s</h2>'
+                    f'<p>{len(r["recent"])} held for review. Scan again after writing stops.</p>'
+                    '<code>' + (", ".join(span(a, b) for a, b in ranges(r["recent"])) or "None") +
+                    '</code></article>')
     if "rescue" in r:
         w = r["rescue"]
         label = span(*w["bounds"]) if w["bounds"] else "No eligible window"
@@ -293,13 +307,15 @@ def main(argv=None):
     mode.add_argument("--window", type=int, help="Minimize repairs for exactly N consecutive samples")
     mode.add_argument("--budget", type=int, help="Plan the longest run within N frame repairs")
     parser.add_argument("--anchor", type=int, help="Require this sampled frame in the selected run")
+    parser.add_argument("--settle", type=int, default=0,
+                        help="Hold files modified within N seconds for review")
     args = parser.parse_args(argv)
     if args.anchor is not None and args.budget is None and args.window is None:
         parser.error("--anchor requires --budget or --window")
     if args.fail_on_regression and not args.baseline:
         parser.error("--fail-on-regression requires --baseline")
     try:
-        r = audit(args.folder, args.pattern, args.start, args.end, args.min_bytes, args.step)
+        r = audit(args.folder, args.pattern, args.start, args.end, args.min_bytes, args.step, settle=args.settle)
         if args.baseline:
             previous = json.loads(args.baseline.read_text(encoding="utf-8-sig"))
             r["comparison"] = compare(r, previous)
@@ -327,6 +343,8 @@ def main(argv=None):
         print(f'{r["passed"]}/{r["total"]} passed')
         for key in ("missing", "small", "inspect"):
             print(key, len(r[key]))
+        if args.settle:
+            print("Recent writes held for review:", len(r["recent"]))
         if "rescue" in r:
             w = r["rescue"]
             print("Rescue:", w["bounds"], "samples:", w["samples"],
